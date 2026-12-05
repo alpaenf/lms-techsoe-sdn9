@@ -74,7 +74,9 @@ class ExamWordExportService
 
     protected function escapeXml(string $text): string
     {
-        return htmlspecialchars($text, ENT_XML1 | ENT_COMPAT, 'UTF-8');
+        $sanitized = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/', '', $text) ?? '';
+
+        return htmlspecialchars($sanitized, ENT_XML1 | ENT_COMPAT | ENT_SUBSTITUTE, 'UTF-8');
     }
 
     protected function buildRootRelsXml(): string
@@ -171,6 +173,7 @@ class ExamWordExportService
 
         $entry = [
             'id' => $rId,
+            'docPrId' => $this->imageCounter,
             'target' => $target,
             'path' => $fullPath,
             'wEmu' => $wEmu,
@@ -199,7 +202,7 @@ class ExamWordExportService
             '<w:drawing>' .
             '<wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">' .
             '<wp:extent cx="' . $w . '" cy="' . $h . '"/>' .
-            '<wp:docPr id="' . rand(100, 99999) . '" name="' . $name . '"/>' .
+            '<wp:docPr id="' . ($img['docPrId'] ?? 1) . '" name="' . $name . '"/>' .
             '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' .
             '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' .
             '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">' .
@@ -280,12 +283,12 @@ class ExamWordExportService
             '</w:tblPr>' .
             '<w:tr>' .
             '<w:tc><w:tcPr><w:tcW w:w="4600" w:type="dxa"/></w:tcPr>' .
-            '<w:p><w:r><w:b/><w:t>Mata Pelajaran: </w:b></w:r><w:r><w:t>' . $this->escapeXml($subjectName) . '</w:t></w:r></w:p>' .
-            '<w:p><w:r><w:b/><w:t>Kelas / Sasaran: </w:b></w:r><w:r><w:t>' . $this->escapeXml($classLabel) . '</w:t></w:r></w:p>' .
+            '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Mata Pelajaran: </w:t></w:r><w:r><w:t>' . $this->escapeXml($subjectName) . '</w:t></w:r></w:p>' .
+            '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Kelas / Sasaran: </w:t></w:r><w:r><w:t>' . $this->escapeXml($classLabel) . '</w:t></w:r></w:p>' .
             '</w:tc>' .
             '<w:tc><w:tcPr><w:tcW w:w="4600" w:type="dxa"/></w:tcPr>' .
-            '<w:p><w:r><w:b/><w:t>Alokasi Waktu: </w:b></w:r><w:r><w:t>' . $this->escapeXml($duration) . '</w:t></w:r></w:p>' .
-            '<w:p><w:r><w:b/><w:t>Tahun Ajaran: </w:b></w:r><w:r><w:t>' . $this->escapeXml($academicYear) . '</w:t></w:r></w:p>' .
+            '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Alokasi Waktu: </w:t></w:r><w:r><w:t>' . $this->escapeXml($duration) . '</w:t></w:r></w:p>' .
+            '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Tahun Ajaran: </w:t></w:r><w:r><w:t>' . $this->escapeXml($academicYear) . '</w:t></w:r></w:p>' .
             '</w:tc>' .
             '</w:tr>' .
             '</w:tbl>';
@@ -504,7 +507,7 @@ class ExamWordExportService
                     if (! empty($optImages[$rowId])) {
                         $optImg = $this->registerImage($optImages[$rowId]);
                         if ($optImg) {
-                            $xml .= '<w:tr><w:tc/><w:tc>' . $this->imageXml($optImg) . '</w:tc><w:tc/><w:tc/></w:tr>';
+                            $xml .= '<w:tr><w:tc><w:p/></w:tc><w:tc>' . $this->imageXml($optImg) . '</w:tc><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>';
                         }
                     }
                 }

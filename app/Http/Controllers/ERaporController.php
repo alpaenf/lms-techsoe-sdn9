@@ -202,6 +202,7 @@ class ERaporController extends Controller
                 'academic_year_id' => $academicYearId,
             ],
             [
+                'grade_type' => 'uas',
                 'tugas_avg' => $tugas,
                 'uts_score' => $uts,
                 'uas_score' => $uas,

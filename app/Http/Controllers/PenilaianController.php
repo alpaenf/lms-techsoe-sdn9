@@ -455,6 +455,7 @@ class PenilaianController extends Controller
                             'academic_year_id' => $gradebook->academic_year_id,
                         ],
                         [
+                            'grade_type' => 'uas',
                             'tugas_avg' => $avgFormatif,
                             'uts_score' => $avgLmVal,
                             'uas_score' => $sas ?? $avgLmVal,
