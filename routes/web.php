@@ -255,6 +255,7 @@ Route::middleware(['auth', 'verified'])->group(function () {
         Route::post('/{exam}/start', [StudentExamController::class, 'start'])->name('student.exams.start');
         Route::get('/attempts/{attempt}', [StudentExamController::class, 'takeExam'])->name('student.exams.take');
         Route::post('/attempts/{attempt}/save', [StudentExamController::class, 'saveAnswer'])->name('student.exams.save');
+        Route::post('/attempts/{attempt}/sync-batch', [StudentExamController::class, 'syncBatch'])->name('student.exams.sync-batch');
         Route::post('/attempts/{attempt}/submit', [StudentExamController::class, 'submit'])->name('student.exams.submit');
         Route::get('/attempts/{attempt}/review', [StudentExamController::class, 'review'])->name('student.exams.review');
         Route::get('/attempts/{attempt}/result', [StudentExamController::class, 'result'])->name('student.exams.result');
@@ -274,6 +275,13 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::delete('/notifications/{id}', [NotificationController::class, 'destroy'])->name('notifications.destroy');
 
     // Profil Pengguna
+    Route::get('/ping-session', function () {
+        return response()->json([
+            'ok' => true,
+            'csrf_token' => csrf_token(),
+        ]);
+    })->name('session.ping');
+
     Route::get('/profile', [ProfileController::class, 'edit'])->name('profile.edit');
     Route::patch('/profile', [ProfileController::class, 'update'])->name('profile.update');
     Route::delete('/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');

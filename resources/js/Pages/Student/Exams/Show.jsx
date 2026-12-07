@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { Head, Link, router } from '@inertiajs/react';
+import { registerExamServiceWorker } from '@/utils/examOfflineStore';
 import { 
     Clock, 
     BookOpen, 
@@ -16,9 +17,20 @@ import {
     ShieldAlert
 } from 'lucide-react';
 
-export default function StudentExamsShow({ auth, exam, attempts = [], can_attempt, total_questions }) {
+export default function StudentExamsShow({ auth, exam, attempts = [], can_attempt, total_questions, asset_urls = [] }) {
     const [showConfirmModal, setShowConfirmModal] = useState(false);
     const [isStarting, setIsStarting] = useState(false);
+    const [offlineReady, setOfflineReady] = useState(false);
+
+    useEffect(() => {
+        let mounted = true;
+        registerExamServiceWorker(asset_urls).then((res) => {
+            if (mounted && res.supported) {
+                setOfflineReady(true);
+            }
+        });
+        return () => { mounted = false; };
+    }, [asset_urls]);
 
     const getCategoryLabel = (category) => {
         const labels = {
@@ -172,6 +184,12 @@ export default function StudentExamsShow({ auth, exam, attempts = [], can_attemp
                                     <CheckCircle2 className="w-4 h-4 text-emerald-500 mr-2 mt-0.5 flex-shrink-0" />
                                     <span>Sisa kuota pengerjaan Anda: <strong>{exam.max_attempts === 999 ? 'Tak Terbatas' : `${exam.max_attempts - attempts.length} kali`}</strong>.</span>
                                 </li>
+                                {offlineReady && (
+                                    <li className="flex items-start">
+                                        <CheckCircle2 className="w-4 h-4 text-emerald-500 mr-2 mt-0.5 flex-shrink-0" />
+                                        <span className="text-emerald-700 font-semibold">Paket aset ujian &amp; gambar soal telah disiapkan di perangkat untuk ketahanan mode offline.</span>
+                                    </li>
+                                )}
                             </ul>
                         </div>
 

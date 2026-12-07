@@ -804,7 +804,9 @@ class ExamController extends Controller
 
     public function monitor(Exam $exam)
     {
-        $exam->load(['subject', 'class', 'classes', 'questions']);
+        $exam->load(['subject', 'class', 'classes']);
+        $exam->loadCount('questions');
+        $totalQuestions = (int) $exam->questions_count;
 
         $assignedClassIds = $exam->assignedClassIds();
 
@@ -815,12 +817,21 @@ class ExamController extends Controller
             $studentsQuery->whereHas('class', fn ($c) => $c->where('grade_level', 6));
         }
 
+        $latestAttemptsByStudent = StudentExamAttempt::where('exam_id', $exam->id)
+            ->withCount([
+                'answers as answered_count' => fn ($q) => $q
+                    ->whereNotNull('answer_text')
+                    ->where('answer_text', '!=', '')
+                    ->whereNotIn('answer_text', ['[]', '{}']),
+            ])
+            ->orderBy('attempt_number', 'desc')
+            ->get()
+            ->unique('student_id')
+            ->keyBy('student_id');
+
         $students = $studentsQuery->get()
-            ->map(function ($student) use ($exam) {
-                $attempt = StudentExamAttempt::where('exam_id', $exam->id)
-                    ->where('student_id', $student->id)
-                    ->orderBy('attempt_number', 'desc')
-                    ->first();
+            ->map(function ($student) use ($latestAttemptsByStudent, $totalQuestions) {
+                $attempt = $latestAttemptsByStudent->get($student->id);
 
                 return [
                     'id' => $student->id,
@@ -829,7 +840,7 @@ class ExamController extends Controller
                     'class_name' => $student->class?->name ?? 'Kelas 6',
                     'status' => $attempt ? $attempt->status : 'not_started',
                     'attempt_number' => $attempt?->attempt_number,
-                    'progress' => $attempt ? $attempt->getAnsweredCount().'/'.$exam->questions->count() : '0/'.$exam->questions->count(),
+                    'progress' => $attempt ? ((int) $attempt->answered_count).'/'.$totalQuestions : '0/'.$totalQuestions,
                     'score' => $attempt?->percentage,
                     'started_at' => $attempt?->started_at,
                     'submitted_at' => $attempt?->submitted_at,
@@ -920,19 +931,11 @@ class ExamController extends Controller
         $exam->load(['subject', 'class', 'classes', 'academicYear', 'teacher.user']);
         $attempt->load(['student.class', 'answers.question']);
 
-        $order = $attempt->question_order ?? [];
-        if (! empty($order)) {
-            $questions = $exam->questions()
-                ->whereIn('id', $order)
-                ->get()
-                ->sortBy(function ($q) use ($order) {
-                    $pos = array_search($q->id, $order);
-                    return $pos === false ? 999999 : $pos;
-                })
-                ->values();
-        } else {
-            $questions = $exam->questions()->orderBy('order_number')->get();
-        }
+        // Selalu tampilkan urutan soal asli dari guru (bukan urutan acak siswa)
+        $questions = $exam->questions()
+            ->orderBy('order_number')
+            ->orderBy('id')
+            ->get();
 
         $totalExamPossiblePoints = (float) $exam->totalPoints();
         if ($totalExamPossiblePoints <= 0 && $exam->total_points > 0) {

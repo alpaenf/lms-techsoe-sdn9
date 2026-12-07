@@ -19,11 +19,11 @@ export default function ExamsMonitor({ auth, exam, students = [] }) {
     const [statusFilter, setStatusFilter] = useState('all');
     const [isRefreshing, setIsRefreshing] = useState(false);
 
-    // Auto refresh every 20 seconds
+    // Auto refresh every 45 seconds to reduce server load during concurrent exams
     useEffect(() => {
         const interval = setInterval(() => {
             handleRefresh();
-        }, 20000);
+        }, 45000);
         return () => clearInterval(interval);
     }, []);
 

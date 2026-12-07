@@ -25,7 +25,7 @@ import {
     ClipboardCheck
 } from 'lucide-react';
 
-export default function AuthenticatedLayout({ header, children }) {
+export default function AuthenticatedLayout({ header, children, hideHeaderPolling = false }) {
     const { auth } = usePage().props;
     const user = auth.user;
 
@@ -654,7 +654,7 @@ export default function AuthenticatedLayout({ header, children }) {
                         </div>
 
                         {/* Notifications */}
-                        <NotificationDropdown />
+                        {!hideHeaderPolling && <NotificationDropdown />}
 
                         <div className="h-5 w-px bg-slate-200 mx-0.5" />
 
@@ -699,7 +699,7 @@ export default function AuthenticatedLayout({ header, children }) {
                 </main>
 
                 {/* Floating Schedule Reminder for Teachers */}
-                <ScheduleReminderToast role={userRole} />
+                {!hideHeaderPolling && <ScheduleReminderToast role={userRole} />}
 
                 {/* Sticky Clean Footer */}
                 <footer className="bg-white border-t border-slate-200 py-3.5 px-4 sm:px-6 lg:px-8 text-[11px] text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">

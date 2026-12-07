@@ -30,6 +30,21 @@ class ExamQuestion extends Model
         'points' => 'integer',
     ];
 
+    protected static function booted(): void
+    {
+        static::saved(function (ExamQuestion $question) {
+            if ($question->exam_id) {
+                Exam::clearQuestionsCache((int) $question->exam_id);
+            }
+        });
+
+        static::deleted(function (ExamQuestion $question) {
+            if ($question->exam_id) {
+                Exam::clearQuestionsCache((int) $question->exam_id);
+            }
+        });
+    }
+
     /**
      * Mendapatkan daftar seluruh berkas gambar soal (multiple images dengan fallback single image).
      *

@@ -2,10 +2,12 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\Cache;
 
 class Exam extends Model
 {
@@ -56,8 +58,9 @@ class Exam extends Model
             return $classes->first()->name;
         }
 
-        if ($this->class) {
-            return $this->class->name;
+        $singleClass = $this->relationLoaded('class') ? $this->getRelation('class') : $this->class;
+        if ($singleClass) {
+            return $singleClass->name;
         }
 
         if ($this->exam_category === 'ujian_sekolah') {
@@ -132,7 +135,37 @@ class Exam extends Model
 
     public function totalPoints(): int
     {
+        if (array_key_exists('questions_sum_points', $this->attributes)) {
+            return (int) $this->attributes['questions_sum_points'];
+        }
+
+        if ($this->relationLoaded('questions')) {
+            return (int) $this->questions->sum('points');
+        }
+
         return (int) $this->questions()->sum('points');
+    }
+
+    /**
+     * Ambil daftar soal ujian terurut dari cache untuk mengurangi query saat ujian serentak.
+     */
+    public static function getCachedQuestions(int $examId): Collection
+    {
+        $rows = Cache::remember("exam_questions_v2_{$examId}", 3600, function () use ($examId) {
+            return ExamQuestion::where('exam_id', $examId)
+                ->orderBy('order_number')
+                ->orderBy('id')
+                ->get()
+                ->map(fn (ExamQuestion $q) => $q->getAttributes())
+                ->all();
+        });
+
+        return ExamQuestion::hydrate($rows);
+    }
+
+    public static function clearQuestionsCache(int $examId): void
+    {
+        Cache::forget("exam_questions_v2_{$examId}");
     }
 
     public function hasStarted(): bool

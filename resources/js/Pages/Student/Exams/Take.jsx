@@ -11,16 +11,33 @@ import {
     ChevronLeft,
     ChevronRight,
     X,
-    ShieldAlert
+    ShieldAlert,
+    Wifi,
+    WifiOff,
+    Download,
+    RefreshCw
 } from 'lucide-react';
 import QuestionContentRenderer from '@/Components/QuestionContentRenderer';
+import {
+    loadAttemptState,
+    saveAttemptState,
+    clearAttemptState,
+    registerExamServiceWorker,
+} from '@/utils/examOfflineStore';
 
-export default function TakeExam({ auth, attempt, exam, questions = [], answers = {}, time_remaining }) {
+export default function TakeExam({ auth, attempt, exam, questions = [], answers = {}, time_remaining, asset_urls = [] }) {
+    const userId = auth?.user?.id || 'anon';
     const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
     const [studentAnswers, setStudentAnswers] = useState({});
     const [timeLeft, setTimeLeft] = useState(time_remaining);
-    const [saveStatus, setSaveStatus] = useState('idle'); // 'idle' | 'saving' | 'saved' | 'error'
-    const [lastSavedTime, setLastSavedTime] = useState(null);
+    const [saveStatus, setSaveStatus] = useState('idle'); // 'idle' | 'saving' | 'saved' | 'pending' | 'offline' | 'busy'
+    const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
+    const [dirtyIds, setDirtyIds] = useState([]);
+    const [syncedIds, setSyncedIds] = useState([]);
+    const [isFinalizedOffline, setIsFinalizedOffline] = useState(false);
+    const [offlineFinishedAt, setOfflineFinishedAt] = useState(null);
+    const [offlineAutoSubmitFlag, setOfflineAutoSubmitFlag] = useState(false);
+    const [offlineRetryError, setOfflineRetryError] = useState('');
 
     // In-page modal states (No browser alerts / confirms)
     const [showSubmitModal, setShowSubmitModal] = useState(false);
@@ -28,86 +45,326 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [lightboxImage, setLightboxImage] = useState(null);
 
-    // Keep studentAnswers in a ref so periodic autosave always has latest answers without re-creating timers
     const answersRef = useRef(studentAnswers);
     answersRef.current = studentAnswers;
+    const dirtyIdsRef = useRef(new Set());
+    const syncedIdsRef = useRef(new Set());
+    const lastSyncAtRef = useRef(Date.now());
+    const syncInFlightRef = useRef(false);
+    const autoSubmittedRef = useRef(false);
+    const warnedFiveMinRef = useRef(false);
+    const finalizedOfflineRef = useRef(false);
+    const targetEndMsRef = useRef(Date.now() + Math.max(0, Number(time_remaining || 0)) * 1000);
+    const retryDelayMsRef = useRef(5000);
+    const retryTimerRef = useRef(null);
+    const debounceTimerRef = useRef(null);
 
     const currentQuestion = questions[currentQuestionIndex];
 
-    // Initialize answers from backend props
-    useEffect(() => {
-        const initialAnswers = {};
-        Object.keys(answers).forEach(qId => {
-            initialAnswers[qId] = answers[qId]?.answer_text || '';
-        });
-        setStudentAnswers(initialAnswers);
-    }, [answers]);
+    const syncSetsToState = useCallback(() => {
+        setDirtyIds(Array.from(dirtyIdsRef.current));
+        setSyncedIds(Array.from(syncedIdsRef.current));
+    }, []);
 
-    // Timer countdown
-    useEffect(() => {
-        if (timeLeft <= 0) {
-            handleAutoSubmit();
+    const persistLocal = useCallback((finalized = finalizedOfflineRef.current, finishedAt = offlineFinishedAt, isAuto = offlineAutoSubmitFlag) => {
+        saveAttemptState(userId, attempt.id, {
+            answersMap: answersRef.current,
+            dirtyIds: Array.from(dirtyIdsRef.current),
+            syncedIds: Array.from(syncedIdsRef.current),
+            isFinalizedOffline: finalized,
+            clientFinishedAt: finishedAt,
+            isAutoSubmit: isAuto,
+        });
+    }, [userId, attempt.id, offlineFinishedAt, offlineAutoSubmitFlag]);
+
+    const postWithCsrfRefresh = useCallback(async (url, payload) => {
+        try {
+            return await axios.post(url, payload, {
+                headers: { Accept: 'application/json' },
+            });
+        } catch (err) {
+            if (err?.response?.status === 419) {
+                const pingRes = await axios.get(route('session.ping'));
+                if (pingRes?.data?.csrf_token) {
+                    axios.defaults.headers.common['X-CSRF-TOKEN'] = pingRes.data.csrf_token;
+                }
+                return await axios.post(url, payload, {
+                    headers: { Accept: 'application/json' },
+                });
+            }
+            throw err;
+        }
+    }, []);
+
+    const buildAllAnswersPayload = useCallback(() => {
+        return questions.map((q) => ({
+            question_id: q.id,
+            answer_text: answersRef.current[q.id] ?? '',
+        }));
+    }, [questions]);
+
+    const submitAllAnswers = useCallback(async (isAuto = false, finishedAtOverride = null) => {
+        if (isSubmitting) return;
+        setIsSubmitting(true);
+        setOfflineRetryError('');
+
+        const finishedAt = finishedAtOverride || offlineFinishedAt || new Date().toISOString();
+        const wasOffline = !navigator.onLine || finalizedOfflineRef.current;
+
+        try {
+            const res = await postWithCsrfRefresh(route('student.exams.submit', attempt.id), {
+                answers: buildAllAnswersPayload(),
+                client_finished_at: finishedAt,
+                is_offline_submission: wasOffline,
+                is_auto_submit: isAuto,
+            });
+
+            await clearAttemptState(userId, attempt.id);
+            const redirectUrl = res?.data?.redirect_url || route('student.exams.result', attempt.id);
+            router.visit(redirectUrl);
+        } catch (err) {
+            finalizedOfflineRef.current = true;
+            setIsFinalizedOffline(true);
+            setOfflineFinishedAt(finishedAt);
+            setOfflineAutoSubmitFlag(isAuto);
+            setShowSubmitModal(false);
+            setOfflineRetryError(
+                !navigator.onLine
+                    ? 'Perangkat sedang offline. Jawaban Anda aman di perangkat dan akan dikirim otomatis saat sinyal kembali.'
+                    : 'Server sedang sibuk. Sistem akan mencoba mengirim ulang jawaban Anda secara otomatis.'
+            );
+            saveAttemptState(userId, attempt.id, {
+                answersMap: answersRef.current,
+                dirtyIds: Array.from(dirtyIdsRef.current),
+                syncedIds: Array.from(syncedIdsRef.current),
+                isFinalizedOffline: true,
+                clientFinishedAt: finishedAt,
+                isAutoSubmit: isAuto,
+            });
+            setIsSubmitting(false);
+        }
+    }, [isSubmitting, offlineFinishedAt, postWithCsrfRefresh, attempt.id, buildAllAnswersPayload, userId]);
+
+    const flushDirtyQueue = useCallback(async () => {
+        if (finalizedOfflineRef.current || syncInFlightRef.current || dirtyIdsRef.current.size === 0) {
             return;
         }
 
-        const timer = setInterval(() => {
-            setTimeLeft(prev => {
-                if (prev <= 1) {
-                    clearInterval(timer);
-                    handleAutoSubmit();
-                    return 0;
-                }
-                if (prev === 300) { // 5 minutes remaining
-                    setShowFiveMinWarning(true);
-                }
-                return prev - 1;
-            });
-        }, 1000);
-
-        return () => clearInterval(timer);
-    }, [timeLeft]);
-
-    // Save answer via background axios call (no Inertia page re-renders, no JSON mismatch)
-    const saveAnswerApi = useCallback(async (questionId, answerValue) => {
-        if (!questionId) return;
-
-        setSaveStatus('saving');
-        try {
-            await axios.post(route('student.exams.save', attempt.id), {
-                question_id: questionId,
-                answer_text: answerValue ?? ''
-            });
-            setSaveStatus('saved');
-            setLastSavedTime(new Date());
-        } catch (err) {
-            console.error('Gagal menyimpan jawaban:', err);
-            setSaveStatus('error');
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setSaveStatus('offline');
+            return;
         }
-    }, [attempt.id]);
 
-    // Periodic auto-save every 10 seconds
-    useEffect(() => {
-        const autoSave = setInterval(() => {
-            const curQ = questions[currentQuestionIndex];
-            if (curQ) {
-                const currentVal = answersRef.current[curQ.id] || '';
-                saveAnswerApi(curQ.id, currentVal);
+        const batchIds = Array.from(dirtyIdsRef.current);
+        const sentSnapshot = {};
+        const answersPayload = batchIds.map((qId) => {
+            const val = answersRef.current[qId] ?? '';
+            sentSnapshot[qId] = val;
+            return {
+                question_id: Number(qId),
+                answer_text: val,
+            };
+        });
+
+        syncInFlightRef.current = true;
+        setSaveStatus('saving');
+
+        try {
+            await postWithCsrfRefresh(route('student.exams.sync-batch', attempt.id), {
+                answers: answersPayload,
+            });
+
+            batchIds.forEach((qId) => {
+                const numId = Number(qId);
+                if ((answersRef.current[numId] ?? '') === sentSnapshot[qId]) {
+                    dirtyIdsRef.current.delete(numId);
+                    syncedIdsRef.current.add(numId);
+                }
+            });
+
+            lastSyncAtRef.current = Date.now();
+            retryDelayMsRef.current = 5000;
+            syncSetsToState();
+            persistLocal();
+            setSaveStatus(dirtyIdsRef.current.size > 0 ? 'pending' : 'saved');
+        } catch (err) {
+            const status = err?.response?.status;
+            if (status === 409 && err?.response?.data?.redirect_url) {
+                await clearAttemptState(userId, attempt.id);
+                router.visit(err.response.data.redirect_url);
+                return;
             }
-        }, 10000);
+            if (err?.response?.data?.auto_submitted) {
+                await clearAttemptState(userId, attempt.id);
+                router.visit(route('student.exams.result', attempt.id));
+                return;
+            }
 
-        return () => clearInterval(autoSave);
-    }, [currentQuestionIndex, questions, saveAnswerApi]);
+            setSaveStatus(navigator.onLine ? 'busy' : 'offline');
+
+            if (retryTimerRef.current) {
+                clearTimeout(retryTimerRef.current);
+            }
+            const delay = retryDelayMsRef.current;
+            retryDelayMsRef.current = Math.min(60000, delay * 2);
+            retryTimerRef.current = setTimeout(() => {
+                flushDirtyQueue();
+            }, delay);
+        } finally {
+            syncInFlightRef.current = false;
+        }
+    }, [attempt.id, persistLocal, postWithCsrfRefresh, syncSetsToState, userId]);
+
+    // Initialize Service Worker & hydrate IndexedDB + server answers
+    useEffect(() => {
+        let mounted = true;
+        registerExamServiceWorker(asset_urls);
+
+        const serverAnswers = {};
+        const serverSynced = new Set();
+        Object.keys(answers || {}).forEach((qId) => {
+            const numId = Number(qId);
+            const txt = answers[qId]?.answer_text || '';
+            serverAnswers[numId] = txt;
+            if (String(txt).trim() !== '' && txt !== '[]' && txt !== '{}') {
+                serverSynced.add(numId);
+            }
+        });
+
+        loadAttemptState(userId, attempt.id).then((localState) => {
+            if (!mounted) return;
+
+            const merged = { ...serverAnswers };
+            const dirtySet = new Set();
+
+            if (localState && localState.answersMap) {
+                const localDirty = Array.isArray(localState.dirtyIds) ? localState.dirtyIds.map(Number) : [];
+                localDirty.forEach((qId) => {
+                    if (Object.prototype.hasOwnProperty.call(localState.answersMap, qId)) {
+                        merged[qId] = localState.answersMap[qId];
+                        dirtySet.add(qId);
+                        serverSynced.delete(qId);
+                    }
+                });
+
+                if (localState.isFinalizedOffline) {
+                    Object.keys(localState.answersMap).forEach((qId) => {
+                        merged[Number(qId)] = localState.answersMap[qId];
+                    });
+                    finalizedOfflineRef.current = true;
+                    setIsFinalizedOffline(true);
+                    setOfflineFinishedAt(localState.clientFinishedAt || new Date().toISOString());
+                    setOfflineAutoSubmitFlag(Boolean(localState.isAutoSubmit));
+                }
+            }
+
+            answersRef.current = merged;
+            dirtyIdsRef.current = dirtySet;
+            syncedIdsRef.current = serverSynced;
+            setStudentAnswers(merged);
+            syncSetsToState();
+
+            if (dirtySet.size > 0) {
+                setSaveStatus(navigator.onLine ? 'pending' : 'offline');
+                flushDirtyQueue();
+            } else if (serverSynced.size > 0) {
+                setSaveStatus('saved');
+            }
+        });
+
+        return () => {
+            mounted = false;
+        };
+    }, [answers, asset_urls, attempt.id, userId, syncSetsToState, flushDirtyQueue]);
+
+    // Online / Offline listeners + auto-flush
+    useEffect(() => {
+        const handleOnline = () => {
+            setIsOnline(true);
+            retryDelayMsRef.current = 5000;
+            if (finalizedOfflineRef.current) {
+                submitAllAnswers(offlineAutoSubmitFlag, offlineFinishedAt);
+            } else {
+                flushDirtyQueue();
+            }
+        };
+
+        const handleOffline = () => {
+            setIsOnline(false);
+            setSaveStatus('offline');
+        };
+
+        window.addEventListener('online', handleOnline);
+        window.addEventListener('offline', handleOffline);
+
+        return () => {
+            window.removeEventListener('online', handleOnline);
+            window.removeEventListener('offline', handleOffline);
+        };
+    }, [flushDirtyQueue, submitAllAnswers, offlineAutoSubmitFlag, offlineFinishedAt]);
+
+    // Periodic flush (every 35s) ONLY when dirtyIds > 0, or retry every 12s when finalized offline
+    useEffect(() => {
+        const interval = setInterval(() => {
+            if (finalizedOfflineRef.current) {
+                if (navigator.onLine && !isSubmitting) {
+                    submitAllAnswers(offlineAutoSubmitFlag, offlineFinishedAt);
+                }
+            } else if (dirtyIdsRef.current.size > 0) {
+                flushDirtyQueue();
+            }
+        }, finalizedOfflineRef.current ? 12000 : 35000);
+
+        return () => clearInterval(interval);
+    }, [flushDirtyQueue, submitAllAnswers, isSubmitting, offlineAutoSubmitFlag, offlineFinishedAt, isFinalizedOffline]);
+
+    // Monotonic timer countdown (runs once, never recreated every second)
+    useEffect(() => {
+        const updateTimer = () => {
+            if (finalizedOfflineRef.current) return;
+            const remaining = Math.max(0, Math.ceil((targetEndMsRef.current - Date.now()) / 1000));
+            setTimeLeft(remaining);
+
+            if (remaining <= 300 && remaining > 0 && !warnedFiveMinRef.current) {
+                warnedFiveMinRef.current = true;
+                setShowFiveMinWarning(true);
+            }
+
+            if (remaining <= 0 && !autoSubmittedRef.current) {
+                autoSubmittedRef.current = true;
+                submitAllAnswers(true, new Date().toISOString());
+            }
+        };
+
+        updateTimer();
+        const timer = setInterval(updateTimer, 1000);
+        return () => clearInterval(timer);
+    }, [submitAllAnswers]);
+
+    const markDirtyAndScheduleSync = useCallback((questionId, value, immediate = false) => {
+        const numId = Number(questionId);
+        const nextAnswers = { ...answersRef.current, [numId]: value };
+        answersRef.current = nextAnswers;
+        setStudentAnswers(nextAnswers);
+
+        dirtyIdsRef.current.add(numId);
+        syncedIdsRef.current.delete(numId);
+        syncSetsToState();
+        persistLocal();
+
+        setSaveStatus(navigator.onLine ? 'pending' : 'offline');
+
+        if (debounceTimerRef.current) {
+            clearTimeout(debounceTimerRef.current);
+        }
+        debounceTimerRef.current = setTimeout(() => {
+            flushDirtyQueue();
+        }, immediate ? 1200 : 3000);
+    }, [flushDirtyQueue, persistLocal, syncSetsToState]);
 
     const handleAnswerChange = (questionId, value) => {
-        setStudentAnswers(prev => ({
-            ...prev,
-            [questionId]: value
-        }));
-
-        // For multiple choice, save immediately on selection
-        if (currentQuestion?.question_type === 'multiple_choice') {
-            saveAnswerApi(questionId, value);
-        }
+        const isMc = currentQuestion?.question_type === 'multiple_choice';
+        markDirtyAndScheduleSync(questionId, value, isMc);
     };
 
     // Helpers untuk PGK MCMA (Kotak Centang)
@@ -129,8 +386,7 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
             ? currentList.filter(k => k !== key)
             : [...currentList, key];
         const serialized = updated.length > 0 ? JSON.stringify(updated) : '';
-        setStudentAnswers(prev => ({ ...prev, [qId]: serialized }));
-        saveAnswerApi(qId, serialized);
+        markDirtyAndScheduleSync(qId, serialized, true);
     };
 
     // Helpers untuk PGK Kategori (Tabel Benar / Salah)
@@ -150,13 +406,12 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
         const currentMap = getKategoriMap(qId);
         const updated = { ...currentMap, [rowId]: category };
         const serialized = JSON.stringify(updated);
-        setStudentAnswers(prev => ({ ...prev, [qId]: serialized }));
-        saveAnswerApi(qId, serialized);
+        markDirtyAndScheduleSync(qId, serialized, true);
     };
 
     const handleInputBlur = () => {
-        if (currentQuestion) {
-            saveAnswerApi(currentQuestion.id, studentAnswers[currentQuestion.id] || '');
+        if (dirtyIdsRef.current.size > 0) {
+            flushDirtyQueue();
         }
     };
 
@@ -173,24 +428,34 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
 
     const handleConfirmSubmit = () => {
         if (isSubmitting) return;
-        setIsSubmitting(true);
-        router.post(route('student.exams.submit', attempt.id), {}, {
-            onFinish: () => {
-                setIsSubmitting(false);
-                setShowSubmitModal(false);
-            }
-        });
-    };
-
-    const handleAutoSubmit = () => {
-        router.post(route('student.exams.submit', attempt.id));
+        submitAllAnswers(false, new Date().toISOString());
     };
 
     const goToQuestion = (index) => {
-        if (currentQuestion) {
-            saveAnswerApi(currentQuestion.id, studentAnswers[currentQuestion.id] || '');
+        if (dirtyIdsRef.current.size >= 3 || (dirtyIdsRef.current.size > 0 && Date.now() - lastSyncAtRef.current >= 15000)) {
+            flushDirtyQueue();
         }
         setCurrentQuestionIndex(index);
+    };
+
+    const downloadBackupJson = () => {
+        const payload = {
+            attempt_id: attempt.id,
+            exam_id: exam.id,
+            exam_title: exam.title,
+            student_name: auth?.user?.name,
+            client_finished_at: offlineFinishedAt || new Date().toISOString(),
+            answers: buildAllAnswersPayload(),
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `backup_ujian_${exam.id}_attempt_${attempt.id}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
     };
 
     const goNext = () => {
@@ -237,6 +502,7 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
 
     return (
         <AuthenticatedLayout
+            hideHeaderPolling={true}
             header={
                 <div className="flex items-center justify-between">
                     <div>
@@ -293,24 +559,42 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
                                 </div>
                             </div>
 
-                            {/* Auto-save status indicator */}
-                            <div className="flex items-center text-xs font-semibold text-slate-500 shrink-0">
+                            {/* Auto-save & network status indicator */}
+                            <div className="flex items-center gap-2 text-xs font-semibold shrink-0">
+                                <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                    isOnline ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
+                                }`}>
+                                    {isOnline ? <Wifi className="w-3 h-3 mr-1" /> : <WifiOff className="w-3 h-3 mr-1" />}
+                                    {isOnline ? 'Online' : 'Offline'}
+                                </span>
                                 {saveStatus === 'saving' && (
                                     <span className="text-amber-600 flex items-center">
                                         <Save className="w-3.5 h-3.5 mr-1 animate-spin" />
-                                        Menyimpan...
+                                        Menyimpan ke server...
                                     </span>
                                 )}
                                 {saveStatus === 'saved' && (
                                     <span className="text-emerald-600 flex items-center">
                                         <CheckCircle2 className="w-3.5 h-3.5 mr-1" />
-                                        Tersimpan
+                                        Tersimpan di server
                                     </span>
                                 )}
-                                {saveStatus === 'error' && (
+                                {saveStatus === 'pending' && (
+                                    <span className="text-amber-600 flex items-center">
+                                        <Save className="w-3.5 h-3.5 mr-1" />
+                                        {dirtyIds.length} tersimpan di HP
+                                    </span>
+                                )}
+                                {saveStatus === 'offline' && (
+                                    <span className="text-amber-700 flex items-center">
+                                        <AlertTriangle className="w-3.5 h-3.5 mr-1" />
+                                        Mode Offline ({dirtyIds.length} menunggu sinyal)
+                                    </span>
+                                )}
+                                {saveStatus === 'busy' && (
                                     <span className="text-rose-600 flex items-center">
                                         <AlertTriangle className="w-3.5 h-3.5 mr-1" />
-                                        Gagal simpan
+                                        Server sibuk • Coba ulang otomatis
                                     </span>
                                 )}
                                 {saveStatus === 'idle' && (
@@ -656,11 +940,15 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
                                 {questions.map((q, index) => {
                                     const active = currentQuestionIndex === index;
                                     const answered = isAnswered(q.id);
+                                    const isPending = dirtyIds.includes(q.id);
+                                    const isSynced = syncedIds.includes(q.id);
 
                                     let btnClass = 'bg-slate-100 text-slate-600 border-slate-200';
                                     if (active) {
                                         btnClass = 'bg-[#800020] text-white border-[#800020] shadow-sm font-extrabold ring-2 ring-[#800020]/30';
-                                    } else if (answered) {
+                                    } else if (answered && isPending) {
+                                        btnClass = 'bg-amber-100 text-amber-800 border-amber-300 font-bold';
+                                    } else if (answered && (isSynced || !isPending)) {
                                         btnClass = 'bg-emerald-100 text-emerald-800 border-emerald-300 font-bold';
                                     }
 
@@ -685,7 +973,11 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
                                 </div>
                                 <div className="flex items-center gap-2">
                                     <span className="w-3.5 h-3.5 rounded bg-emerald-100 border border-emerald-300" />
-                                    <span>Sudah dijawab</span>
+                                    <span>Tersimpan di server</span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <span className="w-3.5 h-3.5 rounded bg-amber-100 border border-amber-300" />
+                                    <span>Tersimpan di HP (antre kirim)</span>
                                 </div>
                                 <div className="flex items-center gap-2">
                                     <span className="w-3.5 h-3.5 rounded bg-slate-100 border border-slate-200" />
@@ -760,6 +1052,12 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
                                 </div>
                             )}
 
+                            {dirtyIds.length > 0 && (
+                                <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-800">
+                                    Terdapat <strong>{dirtyIds.length} jawaban</strong> yang baru tersimpan di perangkat dan akan ikut dikirim sekaligus saat Anda menekan tombol kumpulkan.
+                                </div>
+                            )}
+
                             <p className="text-xs text-slate-600 font-medium text-center pt-1">
                                 Setelah dikumpulkan, lembar jawaban akan ditutup dan tidak dapat diedit kembali.
                             </p>
@@ -782,6 +1080,59 @@ export default function TakeExam({ auth, attempt, exam, questions = [], answers 
                                 className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition shadow-sm disabled:opacity-50"
                             >
                                 {isSubmitting ? 'Mengumpulkan...' : 'Ya, Kumpulkan'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Offline Finalized Waiting Queue Overlay */}
+            {isFinalizedOffline && (
+                <div className="fixed inset-0 z-[60] bg-slate-900/75 backdrop-blur-sm flex items-center justify-center p-4">
+                    <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+                        <div className="flex items-center gap-3 pb-3 border-b border-slate-100">
+                            <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                                {isOnline ? <RefreshCw className="w-5 h-5 animate-spin" /> : <WifiOff className="w-5 h-5" />}
+                            </div>
+                            <div>
+                                <h3 className="text-sm font-bold text-slate-900">
+                                    Jawaban Aman di Perangkat • Menunggu Pengiriman
+                                </h3>
+                                <p className="text-[11px] text-slate-500">
+                                    {exam.title}
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
+                            <p className="font-bold">Jangan tutup halaman ini sampai pengiriman berhasil.</p>
+                            <p>Sebanyak <strong>{answeredCount} dari {questions.length} soal</strong> sudah terkunci aman di perangkat dan otomatis dikirim begitu sinyal internet tersedia.</p>
+                        </div>
+
+                        {offlineRetryError && (
+                            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3">
+                                {offlineRetryError}
+                            </p>
+                        )}
+
+                        <div className="flex flex-col gap-2 pt-1">
+                            <button
+                                type="button"
+                                onClick={() => submitAllAnswers(offlineAutoSubmitFlag, offlineFinishedAt)}
+                                disabled={isSubmitting}
+                                className="w-full py-2.5 rounded-xl bg-[#800020] hover:bg-[#5C0017] text-white text-xs font-bold transition flex items-center justify-center gap-2 disabled:opacity-50"
+                            >
+                                <Send className="w-4 h-4" />
+                                {isSubmitting ? 'Mengirim ke Server...' : 'Kirim Sekarang'}
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={downloadBackupJson}
+                                className="w-full py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold transition flex items-center justify-center gap-2"
+                            >
+                                <Download className="w-4 h-4" />
+                                Unduh Backup Jawaban (.json)
                             </button>
                         </div>
                     </div>

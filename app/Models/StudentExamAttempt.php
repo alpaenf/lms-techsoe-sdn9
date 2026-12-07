@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\Schema;
 
 class StudentExamAttempt extends Model
 {
@@ -20,13 +21,19 @@ class StudentExamAttempt extends Model
         'total_score',
         'percentage',
         'status',
+        'last_synced_at',
+        'client_finished_at',
+        'is_offline_submission',
     ];
 
     protected $casts = [
         'question_order' => 'array',
         'started_at' => 'datetime',
         'submitted_at' => 'datetime',
+        'last_synced_at' => 'datetime',
+        'client_finished_at' => 'datetime',
         'auto_submitted' => 'boolean',
+        'is_offline_submission' => 'boolean',
         'total_score' => 'decimal:2',
         'percentage' => 'decimal:2',
     ];
@@ -85,6 +92,43 @@ class StudentExamAttempt extends Model
         }
 
         return false;
+    }
+
+    /**
+     * Toleransi batas waktu pengiriman untuk sesi yang sempat offline (default 120 menit).
+     */
+    public function isWithinOfflineGracePeriod(int $graceMinutes = 120): bool
+    {
+        if (! $this->isTimeUp()) {
+            return true;
+        }
+
+        $graceSeconds = $graceMinutes * 60;
+        $durationLimit = $this->started_at->copy()->addSeconds(($this->exam->duration_minutes * 60) + $graceSeconds);
+
+        if (now()->greaterThan($durationLimit)) {
+            return false;
+        }
+
+        if ($this->exam->end_time && now()->greaterThan($this->exam->end_time->copy()->addMinutes($graceMinutes))) {
+            return false;
+        }
+
+        return true;
+    }
+
+    public static function hasOfflineSyncColumns(): bool
+    {
+        static $hasColumns = null;
+        if ($hasColumns === null) {
+            $hasColumns = Schema::hasColumns('student_exam_attempts', [
+                'last_synced_at',
+                'client_finished_at',
+                'is_offline_submission',
+            ]);
+        }
+
+        return $hasColumns;
     }
 
     public function getRemainingSeconds(): int
